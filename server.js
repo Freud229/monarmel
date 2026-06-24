@@ -8,14 +8,14 @@ const DATA_DIR = path.join(ROOT_DIR, "data");
 const DB_XLSX = path.join(DATA_DIR, "GestionBoutique_DB.xlsx");
 const DB_JSON = path.join(DATA_DIR, "GestionBoutique_DB.json");
 const PORT = Number(process.argv.find((arg) => /^\d+$/.test(arg)) || process.env.PORT || 3721);
-const HOST = process.env.HOST || "127.0.0.1";
+const HOST = process.env.HOST || "0.0.0.0";
 const ADMIN_USERNAME = "admin";
 const ADMIN_PASSWORD = "1234@dmin100%";
 
 const defaultState = {
   session: null,
   users: [
-    { username: ADMIN_USERNAME, password: ADMIN_PASSWORD, role: "Administrateur", name: "Administrateur" }
+    { username: ADMIN_USERNAME, password: ADMIN_PASSWORD, role: "Administrateur", name: "Administrateur", email: "" }
   ],
   products: [
     { code: "PUMP_075HP", name: "Pump interdab 0.75HP", sellPrice: 30000 },
@@ -61,6 +61,26 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (url.pathname === "/api/login" && req.method === "POST") {
+    readJsonBody(req)
+      .then((body) => {
+        const username = String(body.username || "").trim();
+        const password = String(body.password || "");
+        const user = state.users.find((item) => item.username === username && item.password === password);
+
+        if (!user) {
+          sendJson(res, 401, { ok: false, message: "Utilisateur ou mot de passe incorrect." });
+          return;
+        }
+
+        sendJson(res, 200, { ok: true, user: publicUser(user) });
+      })
+      .catch((error) => {
+        sendJson(res, 400, { ok: false, message: "Requete de connexion invalide.", error: error.message });
+      });
+    return;
+  }
+
   if (url.pathname === "/api/state" && req.method === "GET") {
     sendJson(res, 200, publicState(state));
     return;
@@ -69,7 +89,11 @@ const server = http.createServer((req, res) => {
   if (url.pathname === "/api/state" && req.method === "POST") {
     readJsonBody(req)
       .then((body) => {
-        const nextState = normalizeState(body.state || body);
+        const incomingState = body.state || body;
+        const nextState = normalizeState({
+          ...incomingState,
+          users: mergeUserPasswords(incomingState.users, state.users)
+        });
         nextState.journal = Array.isArray(state.journal) ? state.journal.slice() : [];
 
         if (body.action) {
@@ -146,10 +170,41 @@ function saveDatabase(nextState) {
 }
 
 function publicState(value) {
+  const normalized = normalizeState(value);
+
   return {
-    ...normalizeState(value),
-    session: null
+    ...normalized,
+    session: null,
+    users: normalized.users.map(publicUser)
   };
+}
+
+function publicUser(user) {
+  return {
+    name: user.name,
+    email: user.email || "",
+    username: user.username,
+    role: normalizeRole(user.role)
+  };
+}
+
+function mergeUserPasswords(users, existingUsers) {
+  if (!Array.isArray(users) || !users.length) return users;
+
+  const existingByUsername = new Map(
+    (Array.isArray(existingUsers) ? existingUsers : [])
+      .map((user) => [String(user.username || "").toLowerCase(), user])
+  );
+
+  return users.map((user) => {
+    const username = String(user.username || "");
+    const existing = existingByUsername.get(username.toLowerCase());
+
+    return {
+      ...user,
+      password: username === ADMIN_USERNAME ? ADMIN_PASSWORD : String(user.password || existing?.password || "")
+    };
+  });
 }
 
 function normalizeState(data) {
@@ -163,6 +218,7 @@ function normalizeState(data) {
     session: source.session || null,
     users: users.map((user) => ({
       name: String(user.name || user.username || ""),
+      email: String(user.email || ""),
       username: String(user.username || ""),
       password: String(user.username || "") === ADMIN_USERNAME ? ADMIN_PASSWORD : String(user.password || ""),
       role: normalizeRole(user.role)
@@ -372,8 +428,8 @@ function buildSheets(value) {
     },
     {
       name: "Utilisateurs",
-      headers: ["Nom", "Identifiant", "Mot de passe", "Role"],
-      rows: value.users.map((user) => [user.name, user.username, user.password, user.role])
+      headers: ["Nom", "Email", "Identifiant", "Mot de passe", "Role"],
+      rows: value.users.map((user) => [user.name, user.email || "", user.username, user.password, user.role])
     },
     {
       name: "Journal",
@@ -475,6 +531,7 @@ function readStateFromWorkbook(filePath) {
     })).filter((row) => row.code),
     users: sheetObjects(sheets.Utilisateurs).map((row) => ({
       name: text(row.Nom),
+      email: text(row.Email || row.Mail),
       username: text(row.Identifiant),
       password: text(row["Mot de passe"]),
       role: text(row.Role)
@@ -840,11 +897,24 @@ const crcTable = (() => {
 })();
 
 function crc32(buffer) {
+  const table = crc32.table || (crc32.table = createCrcTable());
   let crc = 0xffffffff;
   for (const byte of buffer) {
-    crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+    crc = table[(crc ^ byte) & 0xff] ^ (crc >>> 8);
   }
   return (crc ^ 0xffffffff) >>> 0;
+}
+
+function createCrcTable() {
+  const table = new Uint32Array(256);
+  for (let index = 0; index < 256; index += 1) {
+    let c = index;
+    for (let bit = 0; bit < 8; bit += 1) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[index] = c >>> 0;
+  }
+  return table;
 }
 
 function dosTimeDate(dateValue) {

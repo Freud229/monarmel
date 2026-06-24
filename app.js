@@ -1,11 +1,13 @@
 const STORAGE_KEY = "gestion_boutique_v1";
+const API_STATE_URL = "/api/state";
+const API_LOGIN_URL = "/api/login";
 const ADMIN_USERNAME = "admin";
 const ADMIN_PASSWORD = "1234@dmin100%";
 
 const demoData = {
   session: null,
   users: [
-    { username: ADMIN_USERNAME, password: ADMIN_PASSWORD, role: "Administrateur", name: "Administrateur" }
+    { username: ADMIN_USERNAME, password: ADMIN_PASSWORD, role: "Administrateur", name: "Administrateur", email: "" }
   ],
   products: [
     { code: "PUMP_075HP", name: "Pump interdab 0.75HP", sellPrice: 30000 },
@@ -23,10 +25,12 @@ const demoData = {
   transfers: [],
   hiddenInvoiceTickets: [],
   sales: [],
-  cart: []
+  cart: [],
+  journal: []
 };
 
 let state = loadState();
+let serverSaveQueue = Promise.resolve();
 
 const views = {
   dashboard: ["Tableau de bord", "Vue globale du magasin, de la boutique et des ventes."],
@@ -60,15 +64,18 @@ document.addEventListener("DOMContentLoaded", () => {
   bindForms();
   renderAll();
   updateAuth();
+  refreshStateFromServer().catch((error) => {
+    console.warn("Base serveur indisponible :", error.message);
+  });
 });
 
 function bindLogin() {
-  document.getElementById("loginForm").addEventListener("submit", (event) => {
+  document.getElementById("loginForm").addEventListener("submit", async (event) => {
     event.preventDefault();
 
     const username = document.getElementById("loginUser").value.trim();
     const password = document.getElementById("loginPassword").value;
-    const user = state.users.find((item) => item.username === username && item.password === password);
+    const user = await authenticateUser(username, password);
 
     if (!user) {
       alert("Utilisateur ou mot de passe incorrect.");
@@ -83,13 +90,16 @@ function bindLogin() {
     };
 
     event.target.reset();
-    commit();
+    commit({ sync: false });
     updateAuth();
+    refreshStateFromServer().catch((error) => {
+      console.warn("Actualisation serveur impossible :", error.message);
+    });
   });
 
   document.getElementById("logout").addEventListener("click", () => {
     state.session = null;
-    commit();
+    commit({ sync: false });
     updateAuth();
   });
 }
@@ -123,30 +133,34 @@ function loadState() {
 }
 
 function normalizeState(data) {
-  const users = Array.isArray(data.users) && data.users.length ? data.users : structuredClone(demoData.users);
+  const source = data && typeof data === "object" ? data : {};
+  const users = Array.isArray(source.users) && source.users.length ? source.users : structuredClone(demoData.users);
   const normalizedUsers = users.map((user) => ({
-    ...user,
-    password: user.username === ADMIN_USERNAME ? ADMIN_PASSWORD : user.password,
+    name: String(user.name || user.username || ""),
+    email: String(user.email || ""),
+    username: String(user.username || ""),
+    password: user.username === ADMIN_USERNAME ? ADMIN_PASSWORD : String(user.password || ""),
     role: normalizeRole(user.role)
-  }));
-  const normalizedSession = data.session ? {
-    ...data.session,
-    role: normalizeRole(data.session.role)
+  })).filter((user) => user.username);
+  const normalizedSession = source.session ? {
+    ...source.session,
+    role: normalizeRole(source.session.role)
   } : null;
 
   return {
     ...structuredClone(demoData),
-    ...data,
+    ...source,
     session: normalizedSession,
     users: normalizedUsers,
-    products: Array.isArray(data.products) ? data.products : [],
-    warehouse: data.warehouse || {},
-    shop: data.shop || {},
-    transferDraft: Array.isArray(data.transferDraft) ? data.transferDraft : [],
-    transfers: Array.isArray(data.transfers) ? data.transfers : [],
-    hiddenInvoiceTickets: Array.isArray(data.hiddenInvoiceTickets) ? data.hiddenInvoiceTickets : [],
-    sales: Array.isArray(data.sales) ? data.sales : [],
-    cart: Array.isArray(data.cart) ? data.cart : []
+    products: Array.isArray(source.products) ? source.products : [],
+    warehouse: source.warehouse || {},
+    shop: source.shop || {},
+    transferDraft: Array.isArray(source.transferDraft) ? source.transferDraft : [],
+    transfers: Array.isArray(source.transfers) ? source.transfers : [],
+    hiddenInvoiceTickets: Array.isArray(source.hiddenInvoiceTickets) ? source.hiddenInvoiceTickets : [],
+    sales: Array.isArray(source.sales) ? source.sales : [],
+    cart: Array.isArray(source.cart) ? source.cart : [],
+    journal: Array.isArray(source.journal) ? source.journal : []
   };
 }
 
@@ -208,6 +222,91 @@ function updateBackupActions() {
 
 function saveState() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+}
+
+function canUseServerApi() {
+  return window.location.protocol === "http:" || window.location.protocol === "https:";
+}
+
+async function authenticateUser(username, password) {
+  if (canUseServerApi()) {
+    try {
+      const response = await fetch(API_LOGIN_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password })
+      });
+
+      if (response.status === 401) return null;
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+      const data = await response.json();
+      if (data && data.user) return data.user;
+    } catch (error) {
+      console.warn("Connexion serveur impossible, essai local :", error.message);
+    }
+  }
+
+  return state.users.find((item) => item.username === username && item.password === password) || null;
+}
+
+async function refreshStateFromServer() {
+  if (!canUseServerApi()) return false;
+
+  const currentSession = state.session;
+  const response = await fetch(API_STATE_URL, { cache: "no-store" });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+  const remoteState = normalizeState(await response.json());
+  state = {
+    ...remoteState,
+    session: reconcileSession(currentSession, remoteState.users)
+  };
+
+  saveState();
+  renderAll();
+  updateAuth();
+  return true;
+}
+
+function reconcileSession(session, users) {
+  if (!session) return null;
+
+  const user = users.find((item) => item.username === session.username);
+  if (!user) return null;
+
+  return {
+    ...session,
+    name: user.name,
+    role: normalizeRole(user.role)
+  };
+}
+
+function saveStateToServer(action = "mise_a_jour", details = {}) {
+  if (!canUseServerApi()) return Promise.resolve(true);
+
+  serverSaveQueue = serverSaveQueue
+    .catch(() => true)
+    .then(async () => {
+      const response = await fetch(API_STATE_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ state, action, details })
+      });
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.message || `HTTP ${response.status}`);
+      }
+
+      return true;
+    })
+    .catch((error) => {
+      console.warn("Sauvegarde serveur impossible :", error.message);
+      return false;
+    });
+
+  return serverSaveQueue;
 }
 
 function money(value) {
@@ -350,7 +449,7 @@ function addProduct(event) {
   commit();
 }
 
-function addUser(event) {
+async function addUser(event) {
   event.preventDefault();
 
   if (!isAdmin()) {
@@ -362,12 +461,13 @@ function addUser(event) {
 
   const user = {
     name: document.getElementById("newUserName").value.trim(),
+    email: document.getElementById("newUserEmail").value.trim(),
     username: document.getElementById("newUsername").value.trim(),
     password: document.getElementById("newUserPassword").value,
     role: normalizeRole(document.getElementById("newUserRole").value)
   };
 
-  if (!user.name || !user.username || !user.password || !user.role) {
+  if (!user.name || !user.email || !user.username || !user.password || !user.role) {
     alert("Tous les champs utilisateur sont obligatoires.");
     return;
   }
@@ -379,7 +479,11 @@ function addUser(event) {
 
   state.users.push(user);
   event.target.reset();
-  commit();
+  const saved = await commit({
+    action: "creation_utilisateur",
+    details: { username: user.username, role: user.role }
+  });
+  if (!saved) return alert("Utilisateur cree localement, mais la sauvegarde serveur a echoue.");
   alert("Utilisateur créé.");
 }
 
@@ -704,9 +808,11 @@ function cartTotal() {
   return state.cart.reduce((sum, item) => sum + Number(item.total || 0), 0);
 }
 
-function commit() {
+function commit(options = {}) {
+  const settings = typeof options === "string" ? { action: options } : options;
   saveState();
   renderAll();
+  return settings.sync === false ? Promise.resolve(true) : saveStateToServer(settings.action, settings.details);
 }
 
 function renderAll() {
@@ -813,13 +919,14 @@ function renderUsers() {
   const rows = state.users.map((user) => `
     <tr>
       <td>${escapeHtml(user.name)}</td>
+      <td>${escapeHtml(user.email || "")}</td>
       <td>${escapeHtml(user.username)}</td>
       <td>${escapeHtml(user.role)}</td>
       <td>${canDeleteUsers(user.username) ? `<button type="button" class="button-danger" onclick="deleteUser('${escapeJs(user.username)}')">Supprimer</button>` : ""}</td>
     </tr>
   `).join("");
 
-  document.getElementById("usersTable").innerHTML = table(["Nom", "Identifiant", "Rôle", "Actions"], rows);
+  document.getElementById("usersTable").innerHTML = table(["Nom", "Email", "Identifiant", "Role", "Actions"], rows);
 }
 
 function canDeleteUsers(username) {
